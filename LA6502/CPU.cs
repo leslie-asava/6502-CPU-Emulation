@@ -19,14 +19,12 @@ namespace LA6502.CPU
         // Reset the CPU e.g when powered on
         public void Reset(Memory memory)
         {
-            PC = 0xFFFC;
+            PC = (Word)(memory[0xFFFD] << 8 | memory[0xFFFC]);
             SP = 0xFF;
             A = 0x00;
             X = 0x00;
             Y = 0x00;
-            StatusFlags = 0x00;
-
-            memory.Initialize();
+            StatusFlags = (byte)(1 << (int)ProcessorFlags.I);
         }
 
         // Request an aditional clock cycle e.g., when the Page Boundary is crossed
@@ -50,23 +48,23 @@ namespace LA6502.CPU
         // Check if a bit in a register is set
         public bool IsBitSet(byte Register, int bitPosition)
         {
-            return (StatusFlags & 1 << bitPosition) != 0;
+            return (Register & 1 << bitPosition) != 0;
         }
 
         // Set a Processor Status flag
-        public void SetFlag(byte StatusFlags, ProcessorFlags bitPosition)
+        public void SetFlag(ProcessorFlags bitPosition)
         {
             StatusFlags |= (byte)(1 << (int)bitPosition);
         }
 
         // Clear a Processor Status flag
-        public void ClearFlag(byte StatusFlags, ProcessorFlags bitPosition)
+        public void ClearFlag(ProcessorFlags bitPosition)
         {
             StatusFlags &= (byte)~(1 << (int)bitPosition);
         }
 
         // Toggle a Processor Status flag
-        public void ToggleFlag(byte StatusFlags, ProcessorFlags bitPosition)
+        public void ToggleFlag(ProcessorFlags bitPosition)
         {
             StatusFlags ^= (byte)(1 << (int)bitPosition);
         }
@@ -87,14 +85,17 @@ namespace LA6502.CPU
         // Set the Zero and Negative flags appropriately
         void SetZeroAndNegativeFlags(Byte register)
         {
+            ClearFlag(ProcessorFlags.Z);
+            ClearFlag(ProcessorFlags.N);
+
             if (register == 0)
             {
-                SetFlag(StatusFlags, ProcessorFlags.Z);
+                SetFlag(ProcessorFlags.Z);
             }
 
             if (IsBitSet(register, 7))
             {
-                SetFlag(StatusFlags, ProcessorFlags.N);
+                SetFlag(ProcessorFlags.N);
             }
         }
 
@@ -169,11 +170,9 @@ namespace LA6502.CPU
         // Pop a byte from the Stack and increment the Stack Pointer
         public Byte PopFromStack(ref uint32 cycles, Memory memory)
         {
-            Byte data = ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
-            SP++;
             CycleTick(ref cycles);
-
-            return data;
+            SP++;
+            return ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
         }
 
         // Zero Page Adressing Mode
@@ -277,13 +276,13 @@ namespace LA6502.CPU
         public Word AddressIndirectX(ref uint32 cycles, Memory memory)
         {
             // The address in the instruction points to another address
-            Word zeroPageAddress = FetchByte(ref cycles, memory);
+            byte zeroPageAddress = FetchByte(ref cycles, memory);
             zeroPageAddress = (byte)(zeroPageAddress + X);
 
             CycleTick(ref cycles);
 
             // The absolute address we've gotten point to yet another address that holds the target data
-            Word address = ReadWord(ref cycles, memory, zeroPageAddress);
+            Word address = ReadZeroPageWord(ref cycles, memory, zeroPageAddress);
 
             return address;
         }
@@ -292,8 +291,8 @@ namespace LA6502.CPU
         public Word AddressIndirectY(ref uint32 cycles, Memory memory, bool variableCycles = false)
         {
             // The address in the instruction points to another address
-            Word zeroPageAddress = FetchByte(ref cycles, memory);
-            Word address = ReadWord(ref cycles, memory, zeroPageAddress);
+            byte zeroPageAddress = FetchByte(ref cycles, memory);
+            Word address = ReadZeroPageWord(ref cycles, memory, zeroPageAddress);
 
             Word originalHighByte = (Word)(address & 0xFF00);
             address = (Word)(address + Y);
@@ -313,6 +312,14 @@ namespace LA6502.CPU
             }
 
             return address;
+        }
+
+        Word ReadZeroPageWord(ref uint32 cycles, Memory memory, byte address)
+        {
+            byte lowByte = ReadByte(ref cycles, memory, address);
+            byte highByte = ReadByte(ref cycles, memory, (byte)(address + 1));
+
+            return (Word)(highByte << 8 | lowByte);
         }
 
         // Relative Addressing Mode
@@ -677,7 +684,7 @@ namespace LA6502.CPU
                         {
                             A = Y;
                             CycleTick(ref cycles);
-                            SetZeroAndNegativeFlags(X);
+                            SetZeroAndNegativeFlags(A);
                         }
                         break;
 
@@ -695,7 +702,6 @@ namespace LA6502.CPU
                         {
                             SP = X;
                             CycleTick(ref cycles);
-                            SetZeroAndNegativeFlags(X);
                         }
                         break;
 
@@ -721,6 +727,7 @@ namespace LA6502.CPU
                             Byte data = PopFromStack(ref cycles, memory);
                             A = data;
                             CycleTick(ref cycles);
+                            SetZeroAndNegativeFlags(A);
                         }
                         break;
 

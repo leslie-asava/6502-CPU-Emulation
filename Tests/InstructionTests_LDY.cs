@@ -14,6 +14,8 @@ namespace CPUTests
         {
             memory = new Memory();
             cpu = new CPU();
+            memory[0xFFFC] = 0xFC;
+            memory[0xFFFD] = 0xFF;
             cpu.Reset(memory);
         }
 

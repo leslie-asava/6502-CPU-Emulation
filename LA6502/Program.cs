@@ -6,6 +6,8 @@ class Program
     static int Main()
     {
         Memory memory = new Memory();
+        memory[0xFFFC] = 0xFC;
+        memory[0xFFFD] = 0xFF;
         CPU cpu = new CPU();
         cpu.Reset(memory);
         Opcodes opcode = Opcodes.LDA_ABS_X;

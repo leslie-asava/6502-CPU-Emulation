@@ -16,6 +16,8 @@ namespace CPUTests
         {
             memory = new Memory();
             cpu = new CPU();
+            memory[0xFFFC] = 0xFC;
+            memory[0xFFFD] = 0xFF;
             cpu.Reset(memory);
         }
 
@@ -70,11 +72,13 @@ namespace CPUTests
         {
             Opcodes opcode = Opcodes.PLA;
             memory[0xFFFC] = (byte)opcode;
-            memory[0x0100 + 0xFE] = 0x42;
+            memory[0x0100 + 0xFF] = 0x80;
             cpu.SP = 0xFE;
             cpu.Execute(Clock.OpcodeCycles[opcode], memory);
 
-            Assert.That(cpu.A, Is.EqualTo(0x42), "Accumulator should be pulled from the stack.");
+            Assert.That(cpu.A, Is.EqualTo(0x80), "Accumulator should be pulled from the stack.");
+            Assert.That(cpu.IsFlagSet(cpu.StatusFlags, ProcessorFlags.Z), Is.False);
+            Assert.That(cpu.IsFlagSet(cpu.StatusFlags, ProcessorFlags.N), Is.True);
         }
 
         [Test]
@@ -82,7 +86,7 @@ namespace CPUTests
         {
             Opcodes opcode = Opcodes.PLP;
             memory[0xFFFC] = (byte)opcode;
-            memory[0x0100 + 0xFE] = 0x42;
+            memory[0x0100 + 0xFF] = 0x42;
             cpu.SP = 0xFE;
             cpu.Execute(Clock.OpcodeCycles[opcode], memory);
 
