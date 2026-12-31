@@ -46,6 +46,45 @@ public class OpcodeMatrixTests
     }
 
     [Test]
+    public void EveryOfficialOpcodeExecutesWithoutUnsupportedOpcodeFailure()
+    {
+        foreach (var opcode in Enum.GetValues<Opcodes>())
+        {
+            var memory = new Memory();
+            var cpu = new CPU
+            {
+                PC = 0x8000,
+                SP = 0xFF
+            };
+            memory[0x8000] = (byte)opcode;
+            memory[0x9000] = (byte)Opcodes.NOP;
+
+            if (opcode == Opcodes.RTS)
+            {
+                cpu.SP = 0xFD;
+                memory[0x01FE] = 0x00;
+                memory[0x01FF] = 0x90;
+            }
+            else if (opcode == Opcodes.RTI)
+            {
+                cpu.SP = 0xFC;
+                memory[0x01FD] = 0x00;
+                memory[0x01FE] = 0x00;
+                memory[0x01FF] = 0x90;
+            }
+            else if (opcode == Opcodes.BRK)
+            {
+                memory[0xFFFE] = 0x00;
+                memory[0xFFFF] = 0x90;
+            }
+
+            Assert.DoesNotThrow(
+                () => cpu.Execute(Clock.OpcodeCycles[opcode], memory),
+                $"Opcode 0x{(byte)opcode:X2} ({opcode}) should dispatch successfully.");
+        }
+    }
+
+    [Test]
     public void UnsupportedOpcodeThrowsDeterministicException()
     {
         var memory = new Memory();

@@ -64,7 +64,7 @@ namespace CPUTests
             cpu.SP = 0xFF;
             cpu.Execute(Clock.OpcodeCycles[opcode], memory);
 
-            Assert.That(memory[(uint32)(0x0100 + cpu.SP + 1)], Is.EqualTo(cpu.StatusFlags), "Processor Status Flags should be pushed to the stack.");
+            Assert.That(memory[(uint32)(0x0100 + cpu.SP + 1)], Is.EqualTo(0x72), "PHP should set break and unused bits in the pushed status byte.");
         }
 
         [Test]
@@ -90,7 +90,7 @@ namespace CPUTests
             cpu.SP = 0xFE;
             cpu.Execute(Clock.OpcodeCycles[opcode], memory);
 
-            Assert.That(cpu.StatusFlags, Is.EqualTo(0x42), "Processor Status Flags should be pulled from the stack.");
+            Assert.That(cpu.StatusFlags, Is.EqualTo(0x62), "PLP should clear break and set the unused status bit.");
         }
     }
 }

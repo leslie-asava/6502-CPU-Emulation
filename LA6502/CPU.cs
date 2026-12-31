@@ -2,7 +2,6 @@ using LA6502.Types;
 
 using Word = ushort;
 using uint32 = uint;
-using int32 = int;
 
 namespace LA6502.CPU
 {
@@ -530,12 +529,26 @@ namespace LA6502.CPU
         {
             Byte offset = FetchByte(ref cycles, memory);
 
-            var e = (sbyte)offset;
             Word address = (Word)(PC + (sbyte)offset);
 
             CycleTick(ref cycles);
 
             return address;
+        }
+
+        // Execute the instruction at the current program counter.
+        public uint32 Step(IBus memory)
+        {
+            byte opcode = memory.Read(PC);
+            Opcodes instruction = (Opcodes)opcode;
+            if (!Clock.OpcodeCycles.TryGetValue(instruction, out uint32 cycles))
+            {
+                throw new InvalidOperationException($"Unsupported opcode '0x{opcode:X2}' at address '0x{PC:X4}'");
+            }
+
+            ulong startCycles = TotalCycles;
+            Execute(cycles, memory);
+            return (uint32)(TotalCycles - startCycles);
         }
 
         // Execute instructions in memory for a number of clock cycles
@@ -919,7 +932,7 @@ namespace LA6502.CPU
                     // Push Processor Status
                     case (byte)Opcodes.PHP:
                         {
-                            Byte data = StatusFlags;
+                            Byte data = (byte)(StatusFlags | 0x30);
                             PushToStack(ref cycles, memory, data);
                         }
                         break;
@@ -938,7 +951,7 @@ namespace LA6502.CPU
                     case (byte)Opcodes.PLP:
                         {
                             Byte data = PopFromStack(ref cycles, memory);
-                            StatusFlags = data;
+                            StatusFlags = (byte)((data & 0xEF) | 0x20);
                             CycleTick(ref cycles);
                         }
                         break;
