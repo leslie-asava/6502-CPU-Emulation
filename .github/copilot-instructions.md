@@ -15,6 +15,9 @@ The CPU library must remain independent from all GUI code.
 - Preserve NMOS 6502 behavior, including decimal-mode flag semantics, zero-page
   wrapping, the indirect `JMP ($xxFF)` page-wrap bug, stack wrapping, and
   documented cycle rules.
+- Hardware interrupts are part of the CPU scope: IRQ is level-sensitive and
+  masked by `I`, NMI is request-based and higher priority, and both use the
+  documented vectors and seven-cycle entry sequence.
 - Official opcodes are in `LA6502\Types.cs`; execution dispatch is in
   `LA6502\CPU.cs`. Keep opcode metadata and dispatch consistent.
 - Undocumented opcodes are out of scope unless the completion plan is explicitly

@@ -23,18 +23,36 @@ namespace LA6502.CPU
         public byte StatusFlags;   // 8-bit Processor Status register
         public IBus? Bus;          // System bus reference
         public ulong TotalCycles;  // Total elapsed clock cycles
+        private bool irqLine;
+        private bool nmiPending;
 
         // Reset the CPU e.g when powered on
         public void Reset(IBus memory)
         {
             Bus = memory;
-            PC = (Word)(memory.Read(0xFFFD) << 8 | memory.Read(0xFFFC));
+            byte resetLow = memory.Read(0xFFFC);
+            byte resetHigh = memory.Read(0xFFFD);
+            PC = (Word)(resetHigh << 8 | resetLow);
             SP = 0xFF;
             A = 0x00;
             X = 0x00;
             Y = 0x00;
             StatusFlags = (byte)(1 << (int)ProcessorFlags.I);
             TotalCycles = 0;
+            irqLine = false;
+            nmiPending = false;
+        }
+
+        // Assert or release the level-sensitive hardware IRQ line.
+        public void SetIRQLine(bool asserted)
+        {
+            irqLine = asserted;
+        }
+
+        // Request a non-maskable interrupt. Repeated requests coalesce until serviced.
+        public void RequestNMI()
+        {
+            nmiPending = true;
         }
 
         // Request an additional clock cycle e.g., when the Page Boundary is crossed
@@ -539,16 +557,34 @@ namespace LA6502.CPU
         // Execute the instruction at the current program counter.
         public uint32 Step(IBus memory)
         {
-            byte opcode = memory.Read(PC);
-            Opcodes instruction = (Opcodes)opcode;
-            if (!Clock.OpcodeCycles.TryGetValue(instruction, out uint32 cycles))
+            ulong startCycles = TotalCycles;
+            Execute(HasPendingInterrupt ? 7u : 1u, memory);
+            return (uint32)(TotalCycles - startCycles);
+        }
+
+        bool HasPendingInterrupt =>
+            nmiPending || (irqLine && IsFlagSet(StatusFlags, ProcessorFlags.I) == false);
+
+        bool ServicePendingInterrupt(ref uint32 cycles, IBus memory)
+        {
+            if (!HasPendingInterrupt)
             {
-                throw new InvalidOperationException($"Unsupported opcode '0x{opcode:X2}' at address '0x{PC:X4}'");
+                return false;
             }
 
-            ulong startCycles = TotalCycles;
-            Execute(cycles, memory);
-            return (uint32)(TotalCycles - startCycles);
+            bool serviceNmi = nmiPending;
+            nmiPending = false;
+            PushToStack(ref cycles, memory, (byte)(PC >> 8));
+            PushToStack(ref cycles, memory, (byte)PC);
+            PushToStack(ref cycles, memory, (byte)((StatusFlags & 0xEF) | 0x20));
+            SetFlag(ProcessorFlags.I);
+            CycleTick(ref cycles);
+
+            Word vector = serviceNmi ? (Word)0xFFFA : (Word)0xFFFE;
+            byte vectorLow = memory.Read(vector);
+            byte vectorHigh = memory.Read((Word)(vector + 1));
+            PC = (Word)(vectorHigh << 8 | vectorLow);
+            return true;
         }
 
         // Execute instructions in memory for a number of clock cycles
@@ -556,6 +592,11 @@ namespace LA6502.CPU
         {
             while (cycles > 0)
             {
+                if (ServicePendingInterrupt(ref cycles, memory))
+                {
+                    continue;
+                }
+
                 byte instruction = FetchByte(ref cycles, memory);
 
                 switch (instruction)
@@ -1454,7 +1495,9 @@ namespace LA6502.CPU
                             PushToStack(ref cycles, memory, (byte)(PC & 0xFF));
                             PushToStack(ref cycles, memory, (byte)(StatusFlags | 0x30)); // Break flag (bit 4) and bit 5 set
                             SetFlag(ProcessorFlags.I);
-                            PC = (Word)(memory.Read(0xFFFF) << 8 | memory.Read(0xFFFE));
+                            byte vectorLow = memory.Read(0xFFFE);
+                            byte vectorHigh = memory.Read(0xFFFF);
+                            PC = (Word)(vectorHigh << 8 | vectorLow);
                         }
                         break;
 
