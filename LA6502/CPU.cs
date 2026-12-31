@@ -1,4 +1,4 @@
-﻿using LA6502.Types;
+using LA6502.Types;
 
 using Word = ushort;
 using uint32 = uint;
@@ -6,8 +6,15 @@ using int32 = int;
 
 namespace LA6502.CPU
 {
+    // Interface representing the 6502 system bus
+    public interface IBus
+    {
+        byte Read(Word address);
+        void Write(Word address, byte data);
+    }
+
     // Emulate 6502 CPU registers and functioning
-    public struct CPU
+    public class CPU
     {
         public Word PC;            // 16-bit Program Counter register
         public byte SP;            // 8-bit Stack Pointer register
@@ -15,19 +22,23 @@ namespace LA6502.CPU
         public byte X;             // 8-bit Index register X
         public byte Y;             // 8-bit Index register Y
         public byte StatusFlags;   // 8-bit Processor Status register
+        public IBus? Bus;          // System bus reference
+        public ulong TotalCycles;  // Total elapsed clock cycles
 
         // Reset the CPU e.g when powered on
-        public void Reset(Memory memory)
+        public void Reset(IBus memory)
         {
-            PC = (Word)(memory[0xFFFD] << 8 | memory[0xFFFC]);
+            Bus = memory;
+            PC = (Word)(memory.Read(0xFFFD) << 8 | memory.Read(0xFFFC));
             SP = 0xFF;
             A = 0x00;
             X = 0x00;
             Y = 0x00;
             StatusFlags = (byte)(1 << (int)ProcessorFlags.I);
+            TotalCycles = 0;
         }
 
-        // Request an aditional clock cycle e.g., when the Page Boundary is crossed
+        // Request an additional clock cycle e.g., when the Page Boundary is crossed
         public void RequestCycle(ref uint32 cycles)
         {
             cycles++;
@@ -36,7 +47,11 @@ namespace LA6502.CPU
         // Use clock cycle
         public void CycleTick(ref uint32 cycles)
         {
-            cycles--;
+            if (cycles > 0)
+            {
+                cycles--;
+            }
+            TotalCycles++;
         }
 
         // Check if a Processor Status flag is set
@@ -99,10 +114,201 @@ namespace LA6502.CPU
             }
         }
 
-        // Fetch the next Byte at the Program Counter
-        public byte FetchByte(ref uint32 cycles, Memory memory)
+        // Set flags for comparison instructions
+        void SetCompareFlags(byte register, byte operand)
         {
-            byte Data = memory[PC];
+            if (register >= operand)
+            {
+                SetFlag(ProcessorFlags.C);
+            }
+            else
+            {
+                ClearFlag(ProcessorFlags.C);
+            }
+
+            if (register == operand)
+            {
+                SetFlag(ProcessorFlags.Z);
+            }
+            else
+            {
+                ClearFlag(ProcessorFlags.Z);
+            }
+
+            if (IsBitSet((byte)(register - operand), 7))
+            {
+                SetFlag(ProcessorFlags.N);
+            }
+            else
+            {
+                ClearFlag(ProcessorFlags.N);
+            }
+        }
+
+        // Execute relative branch conditionally
+        void BranchRelative(ref uint32 cycles, IBus memory, bool condition)
+        {
+            Byte offset = FetchByte(ref cycles, memory);
+
+            if (condition)
+            {
+                CycleTick(ref cycles); // Extra cycle when branch is taken
+
+                Word oldPC = PC;
+                PC = (Word)(PC + (sbyte)offset);
+
+                // Extra cycle if page boundary is crossed
+                if ((PC & 0xFF00) != (oldPC & 0xFF00))
+                {
+                    CycleTick(ref cycles);
+                }
+            }
+        }
+
+        // Jump Indirect with NMOS page boundary bug emulation
+        void JumpIndirect(ref uint32 cycles, IBus memory)
+        {
+            Word pointerAddress = AddressAbsolute(ref cycles, memory);
+
+            byte lowByte = ReadByte(ref cycles, memory, pointerAddress);
+
+            // Replicate 6502 hardware bug: if pointer is at $xxFF, high byte is fetched from $xx00 instead of $xx+1 00
+            Word highByteAddress = (Word)((pointerAddress & 0xFF00) | (Word)((pointerAddress + 1) & 0x00FF));
+            byte highByte = ReadByte(ref cycles, memory, highByteAddress);
+
+            PC = (Word)(highByte << 8 | lowByte);
+        }
+
+        void ExecuteADC(byte operand)
+        {
+            int carryIn = IsFlagSet(StatusFlags, ProcessorFlags.C) ? 1 : 0;
+            int sum = A + operand + carryIn;
+            byte binaryResult = (byte)sum;
+            bool overflow = (~(A ^ operand) & (A ^ sum) & 0x80) != 0;
+            bool decimalMode = IsFlagSet(StatusFlags, ProcessorFlags.D);
+
+            if (decimalMode)
+            {
+                int adjusted = sum;
+                if ((A & 0x0F) + (operand & 0x0F) + carryIn > 9)
+                {
+                    adjusted += 0x06;
+                }
+                bool carryOut = adjusted > 0x99;
+                if (carryOut)
+                {
+                    adjusted += 0x60;
+                }
+
+                if (carryOut) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+                A = (byte)adjusted;
+            }
+            else
+            {
+                if (sum > 0xFF) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+                A = binaryResult;
+            }
+
+            if (overflow) SetFlag(ProcessorFlags.V); else ClearFlag(ProcessorFlags.V);
+            SetZeroAndNegativeFlags(binaryResult);
+        }
+
+        void ExecuteSBC(byte operand)
+        {
+            int borrow = IsFlagSet(StatusFlags, ProcessorFlags.C) ? 0 : 1;
+            int diff = A - operand - borrow;
+            byte binaryResult = (byte)diff;
+            bool overflow = ((A ^ operand) & (A ^ diff) & 0x80) != 0;
+
+            if (IsFlagSet(StatusFlags, ProcessorFlags.D))
+            {
+                int lowNibble = (A & 0x0F) - (operand & 0x0F) - borrow;
+                int highNibble = (A >> 4) - (operand >> 4);
+                if (lowNibble < 0)
+                {
+                    lowNibble -= 6;
+                    highNibble--;
+                }
+                if (highNibble < 0)
+                {
+                    highNibble -= 6;
+                }
+                A = (byte)((highNibble << 4) | (lowNibble & 0x0F));
+            }
+            else
+            {
+                A = (byte)diff;
+            }
+
+            if (diff >= 0) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+            if (overflow) SetFlag(ProcessorFlags.V); else ClearFlag(ProcessorFlags.V);
+            SetZeroAndNegativeFlags(binaryResult);
+        }
+
+        void ExecuteASL_Memory(ref uint32 cycles, IBus memory, Word address)
+        {
+            byte val = ReadByte(ref cycles, memory, address);
+            CycleTick(ref cycles);
+            if (IsBitSet(val, 7)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+            val = (byte)(val << 1);
+            WriteByte(ref cycles, memory, address, val);
+            SetZeroAndNegativeFlags(val);
+        }
+
+        void ExecuteLSR_Memory(ref uint32 cycles, IBus memory, Word address)
+        {
+            byte val = ReadByte(ref cycles, memory, address);
+            CycleTick(ref cycles);
+            if (IsBitSet(val, 0)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+            val = (byte)(val >> 1);
+            WriteByte(ref cycles, memory, address, val);
+            SetZeroAndNegativeFlags(val);
+        }
+
+        void ExecuteROL_Memory(ref uint32 cycles, IBus memory, Word address)
+        {
+            byte val = ReadByte(ref cycles, memory, address);
+            CycleTick(ref cycles);
+            byte oldC = (byte)(IsFlagSet(StatusFlags, ProcessorFlags.C) ? 1 : 0);
+            if (IsBitSet(val, 7)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+            val = (byte)((val << 1) | oldC);
+            WriteByte(ref cycles, memory, address, val);
+            SetZeroAndNegativeFlags(val);
+        }
+
+        void ExecuteROR_Memory(ref uint32 cycles, IBus memory, Word address)
+        {
+            byte val = ReadByte(ref cycles, memory, address);
+            CycleTick(ref cycles);
+            byte oldC = (byte)(IsFlagSet(StatusFlags, ProcessorFlags.C) ? 0x80 : 0);
+            if (IsBitSet(val, 0)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+            val = (byte)((val >> 1) | oldC);
+            WriteByte(ref cycles, memory, address, val);
+            SetZeroAndNegativeFlags(val);
+        }
+
+        void ExecuteINC(ref uint32 cycles, IBus memory, Word address)
+        {
+            byte val = ReadByte(ref cycles, memory, address);
+            CycleTick(ref cycles);
+            val++;
+            WriteByte(ref cycles, memory, address, val);
+            SetZeroAndNegativeFlags(val);
+        }
+
+        void ExecuteDEC(ref uint32 cycles, IBus memory, Word address)
+        {
+            byte val = ReadByte(ref cycles, memory, address);
+            CycleTick(ref cycles);
+            val--;
+            WriteByte(ref cycles, memory, address, val);
+            SetZeroAndNegativeFlags(val);
+        }
+
+        // Fetch the next Byte at the Program Counter
+        public byte FetchByte(ref uint32 cycles, IBus memory)
+        {
+            byte Data = memory.Read(PC);
             PC++;
 
             CycleTick(ref cycles);
@@ -111,13 +317,13 @@ namespace LA6502.CPU
         }
 
         // Fetch the next two Bytes at the Program Counter
-        public Word FetchWord(ref uint32 cycles, Memory memory)
+        public Word FetchWord(ref uint32 cycles, IBus memory)
         {
-            byte lowByte = memory[PC];
+            byte lowByte = memory.Read(PC);
             PC++;
             CycleTick(ref cycles);
 
-            byte highByte = memory[PC];
+            byte highByte = memory.Read(PC);
             PC++;
             CycleTick(ref cycles);
 
@@ -126,9 +332,9 @@ namespace LA6502.CPU
         }
 
         // Read a Byte from a memory adress, does not advance the Program Counter
-        public byte ReadByte(ref uint32 cycles, Memory memory, Word Address)
+        public byte ReadByte(ref uint32 cycles, IBus memory, Word Address)
         {
-            byte Data = memory[Address];
+            byte Data = memory.Read(Address);
 
             CycleTick(ref cycles);
 
@@ -136,14 +342,14 @@ namespace LA6502.CPU
         }
 
         // Read the next two Bytes from a memory address, does not advance the Program Counter
-        public Word ReadWord(ref uint32 cycles, Memory memory, Word address)
+        public Word ReadWord(ref uint32 cycles, IBus memory, Word address)
         {
-            byte lowByte = memory[address];
+            byte lowByte = memory.Read(address);
             CycleTick(ref cycles);
 
             address++;
 
-            byte highByte = memory[address];
+            byte highByte = memory.Read(address);
             CycleTick(ref cycles);
 
 
@@ -152,15 +358,15 @@ namespace LA6502.CPU
         }
 
         // Write a Byte to a memory address
-        public void WriteByte(ref uint32 cycles, Memory memory, Word Address, byte Data)
+        public void WriteByte(ref uint32 cycles, IBus memory, Word Address, byte Data)
         {
-            memory[Address] = Data;
+            memory.Write(Address, Data);
 
             CycleTick(ref cycles);
         }
 
         // Push a byte onto the Stack and decrement the Stack Pointer
-        public void PushToStack(ref uint32 cycles, Memory memory, byte Data)
+        public void PushToStack(ref uint32 cycles, IBus memory, byte Data)
         {
             WriteByte(ref cycles, memory, (Word)(0x0100 + SP), Data);
             SP--;
@@ -168,7 +374,7 @@ namespace LA6502.CPU
         }
 
         // Pop a byte from the Stack and increment the Stack Pointer
-        public Byte PopFromStack(ref uint32 cycles, Memory memory)
+        public Byte PopFromStack(ref uint32 cycles, IBus memory)
         {
             CycleTick(ref cycles);
             SP++;
@@ -176,14 +382,14 @@ namespace LA6502.CPU
         }
 
         // Zero Page Adressing Mode
-        public byte AddressZeroPage(ref uint32 cycles, Memory memory)
+        public byte AddressZeroPage(ref uint32 cycles, IBus memory)
         {
             byte zeroPageAddress = FetchByte(ref cycles, memory);
             return zeroPageAddress;
         }
 
         // X Indexed,Zero Page Addressing Mode
-        public byte AddressZeroPageX(ref uint32 cycles, Memory memory)
+        public byte AddressZeroPageX(ref uint32 cycles, IBus memory)
         {
             byte zeroPageAddress = FetchByte(ref cycles, memory);
             zeroPageAddress = (byte)(zeroPageAddress + X);
@@ -194,7 +400,7 @@ namespace LA6502.CPU
         }
 
         // Y Indexed,Zero Page Addressing Mode
-        public byte AddressZeroPageY(ref uint32 cycles, Memory memory)
+        public byte AddressZeroPageY(ref uint32 cycles, IBus memory)
         {
             byte zeroPageAddress = FetchByte(ref cycles, memory);
             zeroPageAddress = (byte)(zeroPageAddress + Y);
@@ -205,31 +411,30 @@ namespace LA6502.CPU
         }
 
         // Absolute Addressing Mode
-        public Word AddressAbsolute(ref uint32 cycles, Memory memory)
+        public Word AddressAbsolute(ref uint32 cycles, IBus memory)
         {
             Word address = FetchWord(ref cycles, memory);
             return address;
         }
 
         // X Indexed, Absolute Addressing Mode
-        public Word AddressAbsoluteX(ref uint32 cycles, Memory memory, bool variableCycles = false)
+        public Word AddressAbsoluteX(ref uint32 cycles, IBus memory, bool variableCycles = false)
         {
             Word address = FetchWord(ref cycles, memory);
             Word originalHighByte = (Word)(address & 0xFF00);
             address = (Word)(address + X);
 
-            // Check if the high byte has changed, indicating a page boundary crossing
-            if ((address & 0xFF00) != originalHighByte)
+            if (variableCycles)
             {
-                RequestCycle(ref cycles);
-
-                // Decrement cycles if a page boundary was crossed
-                CycleTick(ref cycles);
+                // Check if the high byte has changed, indicating a page boundary crossing
+                if ((address & 0xFF00) != originalHighByte)
+                {
+                    CycleTick(ref cycles);
+                }
             }
-
-            // For instructions whose clock cycles don't vary
-            if (!variableCycles)
+            else
             {
+                // For instructions whose clock cycles don't vary (e.g. STA)
                 CycleTick(ref cycles);
             }
 
@@ -237,22 +442,21 @@ namespace LA6502.CPU
         }
 
         // Y Indexed, Absolute Addressing Mode
-        public Word AddressAbsoluteY(ref uint32 cycles, Memory memory, bool variableCycles = false)
+        public Word AddressAbsoluteY(ref uint32 cycles, IBus memory, bool variableCycles = false)
         {
             Word address = FetchWord(ref cycles, memory);
             Word originalHighByte = (Word)(address & 0xFF00);
             address = (Word)(address + Y);
 
-            // Check if the high byte has changed, indicating a page boundary crossing
-            if ((address & 0xFF00) != originalHighByte)
+            if (variableCycles)
             {
-                RequestCycle(ref cycles);
-
-                // Decrement cycles if a page boundary was crossed
-                CycleTick(ref cycles);
+                // Check if the high byte has changed, indicating a page boundary crossing
+                if ((address & 0xFF00) != originalHighByte)
+                {
+                    CycleTick(ref cycles);
+                }
             }
-
-            if (!variableCycles)
+            else
             {
                 CycleTick(ref cycles);
             }
@@ -261,7 +465,7 @@ namespace LA6502.CPU
         }
 
         // Indirect Addressing Mode
-        public Word AddressIndirect(ref uint32 cycles, Memory memory)
+        public Word AddressIndirect(ref uint32 cycles, IBus memory)
         {
             // The address in the instruction points to another address
             Word pointerAddress = AddressAbsolute(ref cycles, memory);
@@ -273,7 +477,7 @@ namespace LA6502.CPU
         }
 
         // Indexed Indirect, X Addressing Mode
-        public Word AddressIndirectX(ref uint32 cycles, Memory memory)
+        public Word AddressIndirectX(ref uint32 cycles, IBus memory)
         {
             // The address in the instruction points to another address
             byte zeroPageAddress = FetchByte(ref cycles, memory);
@@ -288,7 +492,7 @@ namespace LA6502.CPU
         }
 
         // Indirect Indexed,Y Addressing Mode
-        public Word AddressIndirectY(ref uint32 cycles, Memory memory, bool variableCycles = false)
+        public Word AddressIndirectY(ref uint32 cycles, IBus memory, bool variableCycles = false)
         {
             // The address in the instruction points to another address
             byte zeroPageAddress = FetchByte(ref cycles, memory);
@@ -297,16 +501,15 @@ namespace LA6502.CPU
             Word originalHighByte = (Word)(address & 0xFF00);
             address = (Word)(address + Y);
 
-            // Check if the high byte has changed, indicating a page boundary crossing
-            if ((address & 0xFF00) != originalHighByte)
+            if (variableCycles)
             {
-                RequestCycle(ref cycles);
-
-                // Decrement cycles if a page boundary was crossed
-                CycleTick(ref cycles);
+                // Check if the high byte has changed, indicating a page boundary crossing
+                if ((address & 0xFF00) != originalHighByte)
+                {
+                    CycleTick(ref cycles);
+                }
             }
-
-            if (!variableCycles)
+            else
             {
                 CycleTick(ref cycles);
             }
@@ -314,7 +517,7 @@ namespace LA6502.CPU
             return address;
         }
 
-        Word ReadZeroPageWord(ref uint32 cycles, Memory memory, byte address)
+        Word ReadZeroPageWord(ref uint32 cycles, IBus memory, byte address)
         {
             byte lowByte = ReadByte(ref cycles, memory, address);
             byte highByte = ReadByte(ref cycles, memory, (byte)(address + 1));
@@ -323,7 +526,7 @@ namespace LA6502.CPU
         }
 
         // Relative Addressing Mode
-        public Word AddressRelative(ref uint32 cycles, Memory memory)
+        public Word AddressRelative(ref uint32 cycles, IBus memory)
         {
             Byte offset = FetchByte(ref cycles, memory);
 
@@ -336,7 +539,7 @@ namespace LA6502.CPU
         }
 
         // Execute instructions in memory for a number of clock cycles
-        public void Execute(uint32 cycles, Memory memory)
+        public void Execute(uint32 cycles, IBus memory)
         {
             while (cycles > 0)
             {
@@ -740,9 +943,866 @@ namespace LA6502.CPU
                         }
                         break;
 
+                    // Flag Operations
+                    case (byte)Opcodes.CLC:
+                        ClearFlag(ProcessorFlags.C);
+                        CycleTick(ref cycles);
+                        break;
+
+                    case (byte)Opcodes.SEC:
+                        SetFlag(ProcessorFlags.C);
+                        CycleTick(ref cycles);
+                        break;
+
+                    case (byte)Opcodes.CLI:
+                        ClearFlag(ProcessorFlags.I);
+                        CycleTick(ref cycles);
+                        break;
+
+                    case (byte)Opcodes.SEI:
+                        SetFlag(ProcessorFlags.I);
+                        CycleTick(ref cycles);
+                        break;
+
+                    case (byte)Opcodes.CLV:
+                        ClearFlag(ProcessorFlags.V);
+                        CycleTick(ref cycles);
+                        break;
+
+                    case (byte)Opcodes.CLD:
+                        ClearFlag(ProcessorFlags.D);
+                        CycleTick(ref cycles);
+                        break;
+
+                    case (byte)Opcodes.SED:
+                        SetFlag(ProcessorFlags.D);
+                        CycleTick(ref cycles);
+                        break;
+
+                    // No Operation
+                    case (byte)Opcodes.NOP:
+                        CycleTick(ref cycles);
+                        break;
+
+                    // Register Increments and Decrements
+                    case (byte)Opcodes.INX:
+                        X = (byte)(X + 1);
+                        CycleTick(ref cycles);
+                        SetZeroAndNegativeFlags(X);
+                        break;
+
+                    case (byte)Opcodes.DEX:
+                        X = (byte)(X - 1);
+                        CycleTick(ref cycles);
+                        SetZeroAndNegativeFlags(X);
+                        break;
+
+                    case (byte)Opcodes.INY:
+                        Y = (byte)(Y + 1);
+                        CycleTick(ref cycles);
+                        SetZeroAndNegativeFlags(Y);
+                        break;
+
+                    case (byte)Opcodes.DEY:
+                        Y = (byte)(Y - 1);
+                        CycleTick(ref cycles);
+                        SetZeroAndNegativeFlags(Y);
+                        break;
+
+                    // Logical AND
+                    case (byte)Opcodes.AND_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_ABS_Y:
+                        {
+                            Word address = AddressAbsoluteY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_IND_X:
+                        {
+                            Word address = AddressIndirectX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.AND_IND_Y:
+                        {
+                            Word address = AddressIndirectY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A &= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    // Logical Inclusive OR
+                    case (byte)Opcodes.ORA_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_ABS_Y:
+                        {
+                            Word address = AddressAbsoluteY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_IND_X:
+                        {
+                            Word address = AddressIndirectX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ORA_IND_Y:
+                        {
+                            Word address = AddressIndirectY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A |= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    // Logical Exclusive OR
+                    case (byte)Opcodes.EOR_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_ABS_Y:
+                        {
+                            Word address = AddressAbsoluteY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_IND_X:
+                        {
+                            Word address = AddressIndirectX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.EOR_IND_Y:
+                        {
+                            Word address = AddressIndirectY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            A ^= operand;
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    // Bit Test
+                    case (byte)Opcodes.BIT_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            if ((A & operand) == 0) SetFlag(ProcessorFlags.Z); else ClearFlag(ProcessorFlags.Z);
+                            if (IsBitSet(operand, 6)) SetFlag(ProcessorFlags.V); else ClearFlag(ProcessorFlags.V);
+                            if (IsBitSet(operand, 7)) SetFlag(ProcessorFlags.N); else ClearFlag(ProcessorFlags.N);
+                        }
+                        break;
+
+                    case (byte)Opcodes.BIT_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            if ((A & operand) == 0) SetFlag(ProcessorFlags.Z); else ClearFlag(ProcessorFlags.Z);
+                            if (IsBitSet(operand, 6)) SetFlag(ProcessorFlags.V); else ClearFlag(ProcessorFlags.V);
+                            if (IsBitSet(operand, 7)) SetFlag(ProcessorFlags.N); else ClearFlag(ProcessorFlags.N);
+                        }
+                        break;
+
+                    // Compare Accumulator
+                    case (byte)Opcodes.CMP_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_ABS_Y:
+                        {
+                            Word address = AddressAbsoluteY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_IND_X:
+                        {
+                            Word address = AddressIndirectX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CMP_IND_Y:
+                        {
+                            Word address = AddressIndirectY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(A, operand);
+                        }
+                        break;
+
+                    // Compare X Register
+                    case (byte)Opcodes.CPX_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            SetCompareFlags(X, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CPX_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(X, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CPX_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(X, operand);
+                        }
+                        break;
+
+                    // Compare Y Register
+                    case (byte)Opcodes.CPY_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            SetCompareFlags(Y, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CPY_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(Y, operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.CPY_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            SetCompareFlags(Y, operand);
+                        }
+                        break;
+
+                    // Branch Instructions
+                    case (byte)Opcodes.BCC:
+                        BranchRelative(ref cycles, memory, !IsFlagSet(StatusFlags, ProcessorFlags.C));
+                        break;
+
+                    case (byte)Opcodes.BCS:
+                        BranchRelative(ref cycles, memory, IsFlagSet(StatusFlags, ProcessorFlags.C));
+                        break;
+
+                    case (byte)Opcodes.BEQ:
+                        BranchRelative(ref cycles, memory, IsFlagSet(StatusFlags, ProcessorFlags.Z));
+                        break;
+
+                    case (byte)Opcodes.BNE:
+                        BranchRelative(ref cycles, memory, !IsFlagSet(StatusFlags, ProcessorFlags.Z));
+                        break;
+
+                    case (byte)Opcodes.BMI:
+                        BranchRelative(ref cycles, memory, IsFlagSet(StatusFlags, ProcessorFlags.N));
+                        break;
+
+                    case (byte)Opcodes.BPL:
+                        BranchRelative(ref cycles, memory, !IsFlagSet(StatusFlags, ProcessorFlags.N));
+                        break;
+
+                    case (byte)Opcodes.BVC:
+                        BranchRelative(ref cycles, memory, !IsFlagSet(StatusFlags, ProcessorFlags.V));
+                        break;
+
+                    case (byte)Opcodes.BVS:
+                        BranchRelative(ref cycles, memory, IsFlagSet(StatusFlags, ProcessorFlags.V));
+                        break;
+
+                    // Jump Instructions
+                    case (byte)Opcodes.JMP_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            PC = address;
+                        }
+                        break;
+
+                    case (byte)Opcodes.JMP_IND:
+                        {
+                            JumpIndirect(ref cycles, memory);
+                        }
+                        break;
+
+                    // Subroutines
+                    case (byte)Opcodes.JSR:
+                        {
+                            byte lowByte = FetchByte(ref cycles, memory);
+                            Word returnAddress = PC;
+                            CycleTick(ref cycles);
+                            WriteByte(ref cycles, memory, (Word)(0x0100 + SP), (byte)(returnAddress >> 8));
+                            SP--;
+                            WriteByte(ref cycles, memory, (Word)(0x0100 + SP), (byte)returnAddress);
+                            SP--;
+                            byte highByte = FetchByte(ref cycles, memory);
+                            PC = (Word)(highByte << 8 | lowByte);
+                        }
+                        break;
+
+                    case (byte)Opcodes.RTS:
+                        {
+                            CycleTick(ref cycles);
+                            SP++;
+                            byte lowByte = ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
+                            SP++;
+                            byte highByte = ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
+                            CycleTick(ref cycles);
+                            CycleTick(ref cycles);
+                            PC = (Word)(((highByte << 8) | lowByte) + 1);
+                        }
+                        break;
+
+                    // System Interrupts
+                    case (byte)Opcodes.BRK:
+                        {
+                            PC++; // Skip padding byte
+                            PushToStack(ref cycles, memory, (byte)(PC >> 8));
+                            PushToStack(ref cycles, memory, (byte)(PC & 0xFF));
+                            PushToStack(ref cycles, memory, (byte)(StatusFlags | 0x30)); // Break flag (bit 4) and bit 5 set
+                            SetFlag(ProcessorFlags.I);
+                            PC = (Word)(memory.Read(0xFFFF) << 8 | memory.Read(0xFFFE));
+                        }
+                        break;
+
+                    case (byte)Opcodes.RTI:
+                        {
+                            CycleTick(ref cycles);
+                            SP++;
+                            byte p = ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
+                            StatusFlags = (byte)((p & 0xEF) | 0x20); // Clear B flag, set bit 5
+                            SP++;
+                            byte lowByte = ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
+                            SP++;
+                            byte highByte = ReadByte(ref cycles, memory, (Word)(0x0100 + SP));
+                            CycleTick(ref cycles);
+                            PC = (Word)(highByte << 8 | lowByte);
+                        }
+                        break;
+
+                    // ADC (Add with Carry)
+                    case (byte)Opcodes.ADC_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_ABS_Y:
+                        {
+                            Word address = AddressAbsoluteY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_IND_X:
+                        {
+                            Word address = AddressIndirectX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ADC_IND_Y:
+                        {
+                            Word address = AddressIndirectY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteADC(operand);
+                        }
+                        break;
+
+                    // SBC (Subtract with Carry)
+                    case (byte)Opcodes.SBC_IM:
+                        {
+                            byte operand = FetchByte(ref cycles, memory);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_ABS_Y:
+                        {
+                            Word address = AddressAbsoluteY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_IND_X:
+                        {
+                            Word address = AddressIndirectX(ref cycles, memory);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    case (byte)Opcodes.SBC_IND_Y:
+                        {
+                            Word address = AddressIndirectY(ref cycles, memory, variableCycles: true);
+                            byte operand = ReadByte(ref cycles, memory, address);
+                            ExecuteSBC(operand);
+                        }
+                        break;
+
+                    // INC (Increment Memory)
+                    case (byte)Opcodes.INC_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            ExecuteINC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.INC_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            ExecuteINC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.INC_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            ExecuteINC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.INC_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory);
+                            ExecuteINC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    // DEC (Decrement Memory)
+                    case (byte)Opcodes.DEC_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            ExecuteDEC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.DEC_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            ExecuteDEC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.DEC_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            ExecuteDEC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.DEC_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory);
+                            ExecuteDEC(ref cycles, memory, address);
+                        }
+                        break;
+
+                    // ASL (Arithmetic Shift Left)
+                    case (byte)Opcodes.ASL_ACC:
+                        {
+                            if (IsBitSet(A, 7)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+                            A = (byte)(A << 1);
+                            CycleTick(ref cycles);
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ASL_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            ExecuteASL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ASL_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            ExecuteASL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ASL_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            ExecuteASL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ASL_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory);
+                            ExecuteASL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    // LSR (Logical Shift Right)
+                    case (byte)Opcodes.LSR_ACC:
+                        {
+                            if (IsBitSet(A, 0)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+                            A = (byte)(A >> 1);
+                            CycleTick(ref cycles);
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.LSR_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            ExecuteLSR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.LSR_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            ExecuteLSR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.LSR_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            ExecuteLSR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.LSR_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory);
+                            ExecuteLSR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    // ROL (Rotate Left)
+                    case (byte)Opcodes.ROL_ACC:
+                        {
+                            byte oldC = (byte)(IsFlagSet(StatusFlags, ProcessorFlags.C) ? 1 : 0);
+                            if (IsBitSet(A, 7)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+                            A = (byte)((A << 1) | oldC);
+                            CycleTick(ref cycles);
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROL_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            ExecuteROL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROL_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            ExecuteROL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROL_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            ExecuteROL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROL_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory);
+                            ExecuteROL_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    // ROR (Rotate Right)
+                    case (byte)Opcodes.ROR_ACC:
+                        {
+                            byte oldC = (byte)(IsFlagSet(StatusFlags, ProcessorFlags.C) ? 0x80 : 0);
+                            if (IsBitSet(A, 0)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
+                            A = (byte)((A >> 1) | oldC);
+                            CycleTick(ref cycles);
+                            SetZeroAndNegativeFlags(A);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROR_ZP:
+                        {
+                            byte address = AddressZeroPage(ref cycles, memory);
+                            ExecuteROR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROR_ZP_X:
+                        {
+                            byte address = AddressZeroPageX(ref cycles, memory);
+                            ExecuteROR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROR_ABS:
+                        {
+                            Word address = AddressAbsolute(ref cycles, memory);
+                            ExecuteROR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
+                    case (byte)Opcodes.ROR_ABS_X:
+                        {
+                            Word address = AddressAbsoluteX(ref cycles, memory);
+                            ExecuteROR_Memory(ref cycles, memory, address);
+                        }
+                        break;
+
                     default:
                         {
-                            throw new IndexOutOfRangeException($"Opcode '{instruction}' at address '0x{(PC - 1).ToString("X")}' not handled");
+                            throw new InvalidOperationException($"Unsupported opcode '0x{instruction:X2}' at address '0x{(PC - 1):X4}'");
                         }
                 }
 
@@ -751,9 +1811,9 @@ namespace LA6502.CPU
     }
 
     // Emulate 6502 memory
-    public struct Memory
+    public class Memory : IBus
     {
-        const uint32 MAX_MEMORY = 1024 * 64;
+        public const uint32 MAX_MEMORY = 1024 * 64;
         public readonly Byte[] Data;
 
         public Memory()
@@ -766,25 +1826,26 @@ namespace LA6502.CPU
         {
             get
             {
-                if (address < 0 || address >= MAX_MEMORY)
+                if (address >= MAX_MEMORY)
                     throw new IndexOutOfRangeException("Index out of range.");
                 return Data[address];
             }
             set
             {
-                if (address < 0 || address >= MAX_MEMORY)
+                if (address >= MAX_MEMORY)
                     throw new IndexOutOfRangeException("Index out of range.");
                 Data[address] = value;
             }
         }
 
+        public byte Read(Word address) => this[address];
+
+        public void Write(Word address, byte data) => this[address] = data;
+
         // Initialize Memory with 0s
         public void Initialize()
         {
-            for (uint32 i = 0; i < MAX_MEMORY; i++)
-            {
-                Data[i] = 0;
-            }
+            Array.Clear(Data, 0, Data.Length);
         }
     }
 }
