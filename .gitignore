@@ -364,3 +364,6 @@ FodyWeavers.xsd
 
 # Local CPU completion planning
 CPU_COMPLETION_PLAN.md
+
+# Optional external 6502 functional-test assets
+TestData/

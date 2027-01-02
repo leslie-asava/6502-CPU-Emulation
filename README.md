@@ -57,3 +57,18 @@ The Status Register (P) contains flags that reflect the results of operations:
 The 6502 supports several types of interrupts:
 - **NMI (Non-Maskable Interrupt):** A high-priority interrupt that cannot be disabled.
 - **IRQ (Interrupt Request):** A maskable interrupt that can be disabled or enabled via the Status Register.
+
+## 7. Functional ROM validation
+
+The optional Klaus Dormann functional ROM can be downloaded from the
+[6502_65C02_functional_tests repository](https://github.com/Klaus2m5/6502_65C02_functional_tests/raw/refs/heads/master/bin_files/6502_functional_test.bin).
+Save it as `TestData\6502\6502_functional_test.bin` before running the tests.
+
+`Tests\FunctionalRomTests.cs` loads the 64 KB image, starts execution at `$0400`,
+and runs instructions automatically. It passes when the ROM reaches its documented
+success loop at `$3469`; the accompanying `.lst` file is only for human-readable
+debugging and address lookup. If the ROM is absent, the optional test is skipped.
+
+The instruction limit was originally 20 million as a conservative runaway guard.
+That stopped execution during valid decimal-mode testing before the ROM reached its
+success loop, so it was increased to 200 million.
