@@ -23,7 +23,7 @@ namespace LA6502.CPU
         public byte StatusFlags;   // 8-bit Processor Status register
         public IBus? Bus;          // System bus reference
         public ulong TotalCycles;  // Total elapsed clock cycles
-        private bool irqLine;
+        private bool irqLineAsserted;
         private bool nmiPending;
 
         // Reset the CPU e.g when powered on
@@ -39,14 +39,14 @@ namespace LA6502.CPU
             Y = 0x00;
             StatusFlags = (byte)(1 << (int)ProcessorFlags.I);
             TotalCycles = 0;
-            irqLine = false;
+            irqLineAsserted = false;
             nmiPending = false;
         }
 
         // Assert or release the level-sensitive hardware IRQ line.
         public void SetIRQLine(bool asserted)
         {
-            irqLine = asserted;
+            irqLineAsserted = asserted;
         }
 
         // Request a non-maskable interrupt. Repeated requests coalesce until serviced.
@@ -569,7 +569,7 @@ namespace LA6502.CPU
         }
 
         bool HasPendingInterrupt =>
-            nmiPending || (irqLine && IsFlagSet(StatusFlags, ProcessorFlags.I) == false);
+            nmiPending || (irqLineAsserted && IsFlagSet(StatusFlags, ProcessorFlags.I) == false);
 
         bool ServicePendingInterrupt(ref uint32 cycles, IBus memory)
         {
