@@ -72,3 +72,74 @@ debugging and address lookup. If the ROM is absent, the optional test is skipped
 The instruction limit was originally 20 million as a conservative runaway guard.
 That stopped execution during valid decimal-mode testing before the ROM reached its
 success loop, so it was increased to 200 million.
+
+## 8. CPU scope
+
+The emulator currently targets the **official NMOS 6502 instruction set** and
+includes:
+
+- NMOS decimal-mode `ADC` and `SBC` behavior.
+- Zero-page wrapping and the NMOS indirect `JMP ($xxFF)` page-wrap bug.
+- Stack wrapping, interrupt entry, and `RTI` status semantics.
+- Level-sensitive maskable IRQ and request-based NMI.
+- Instruction cycle accounting and important observable bus ordering.
+- NMOS read-modify-write dummy writes for memory instructions such as `ASL`,
+  `INC`, and `ROR`.
+
+Undocumented NMOS opcodes are intentionally unsupported. They fail explicitly
+with `InvalidOperationException` rather than silently behaving as `NOP`.
+Undocumented opcode behavior varies between chip revisions, so it should be
+added only as a deliberate compatibility target.
+
+This is not currently a 65C02 or 6510 implementation. Those processors would
+require separate opcode, decimal-mode, timing, and bus rules. A 6510-based
+machine would also need its integrated processor port and memory banking.
+
+## 9. Architecture
+
+The CPU is a reusable library and accesses memory only through `IBus`. `Memory`
+provides the default 64 KB implementation. Future machine-specific peripherals
+can be attached through a system bus without adding platform or GUI dependencies
+to the CPU project.
+
+```mermaid
+flowchart LR
+    subgraph CPU[NMOS 6502 CPU]
+        REG[Registers<br/>A, X, Y, SP, PC]
+        FLAGS[Flags<br/>C, Z, I, D, B, V, N]
+        FETCH[Fetch, Decode]
+        ADDR[Addressing Modes]
+        ALU[ALU, Decimal]
+        STACK[Stack, IRQ, NMI]
+        CLOCK[Cycles]
+
+        FETCH --> ADDR
+        ADDR --> ALU
+        REG <--> ALU
+        ALU <--> FLAGS
+        FETCH <--> REG
+        STACK <--> REG
+        STACK <--> FLAGS
+        FETCH --> CLOCK
+        ADDR --> CLOCK
+        ALU --> CLOCK
+        STACK --> CLOCK
+    end
+
+    CPU -->|IBus Read / Write| BUS[System Bus]
+    BUS --> RAM[64 KB Memory]
+    BUS -. future memory mapped devices .-> PERIPH[Peripherals]
+    PERIPH -.-> TIMER[Timer]
+    PERIPH -.-> INPUT[Keyboard, Controller]
+    PERIPH -.-> DISPLAY[Display, Video]
+```
+
+The planned desktop GUI will remain a separate project. It can use the public
+CPU APIs to load programs, run, pause, reset, single-step, inspect registers,
+view memory, and display disassembled instructions.
+
+## 10. Validation
+
+The test suite covers instruction behavior, addressing boundaries, decimal
+arithmetic, interrupts, cycles, bus access, read-modify-write ordering, sample
+programs, and optional external functional-ROM validation.
