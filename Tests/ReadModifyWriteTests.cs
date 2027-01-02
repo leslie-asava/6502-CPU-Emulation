@@ -29,6 +29,7 @@ public class ReadModifyWriteTests
             "R:8000",
             "R:8001",
             "R:0040",
+            "W:0040:81",
             "W:0040:02"
         }));
         Assert.That(bus.Read(0x0040), Is.EqualTo(0x02));

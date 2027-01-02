@@ -70,4 +70,47 @@ public class CycleAccuracyTests
         Assert.That(cpu.StatusFlags, Is.EqualTo(0xE3));
         Assert.That(cpu.TotalCycles, Is.EqualTo(6));
     }
+
+    [Test]
+    public void BranchNotTakenConsumesTwoCycles()
+    {
+        var memory = new Memory();
+        var cpu = new CPU { PC = 0x8000 };
+        memory[0x8000] = (byte)Opcodes.BNE;
+        memory[0x8001] = 0x7F;
+        cpu.SetFlag(ProcessorFlags.Z);
+
+        var cycles = cpu.Step(memory);
+
+        Assert.That(cycles, Is.EqualTo(2));
+        Assert.That(cpu.PC, Is.EqualTo(0x8002));
+    }
+
+    [Test]
+    public void TakenBranchOnTheSamePageConsumesThreeCycles()
+    {
+        var memory = new Memory();
+        var cpu = new CPU { PC = 0x8000 };
+        memory[0x8000] = (byte)Opcodes.BNE;
+        memory[0x8001] = 0x02;
+
+        var cycles = cpu.Step(memory);
+
+        Assert.That(cycles, Is.EqualTo(3));
+        Assert.That(cpu.PC, Is.EqualTo(0x8004));
+    }
+
+    [Test]
+    public void TakenBranchAcrossPageConsumesFourCycles()
+    {
+        var memory = new Memory();
+        var cpu = new CPU { PC = 0x80FD };
+        memory[0x80FD] = (byte)Opcodes.BNE;
+        memory[0x80FE] = 0x01;
+
+        var cycles = cpu.Step(memory);
+
+        Assert.That(cycles, Is.EqualTo(4));
+        Assert.That(cpu.PC, Is.EqualTo(0x8100));
+    }
 }

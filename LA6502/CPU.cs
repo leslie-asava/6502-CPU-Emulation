@@ -265,6 +265,7 @@ namespace LA6502.CPU
         void ExecuteASL_Memory(ref uint32 cycles, IBus memory, Word address)
         {
             byte val = ReadByte(ref cycles, memory, address);
+            memory.Write(address, val); // NMOS 6502 dummy write during read-modify-write
             CycleTick(ref cycles);
             if (IsBitSet(val, 7)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
             val = (byte)(val << 1);
@@ -275,6 +276,7 @@ namespace LA6502.CPU
         void ExecuteLSR_Memory(ref uint32 cycles, IBus memory, Word address)
         {
             byte val = ReadByte(ref cycles, memory, address);
+            memory.Write(address, val);
             CycleTick(ref cycles);
             if (IsBitSet(val, 0)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
             val = (byte)(val >> 1);
@@ -285,6 +287,7 @@ namespace LA6502.CPU
         void ExecuteROL_Memory(ref uint32 cycles, IBus memory, Word address)
         {
             byte val = ReadByte(ref cycles, memory, address);
+            memory.Write(address, val);
             CycleTick(ref cycles);
             byte oldC = (byte)(IsFlagSet(StatusFlags, ProcessorFlags.C) ? 1 : 0);
             if (IsBitSet(val, 7)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
@@ -296,6 +299,7 @@ namespace LA6502.CPU
         void ExecuteROR_Memory(ref uint32 cycles, IBus memory, Word address)
         {
             byte val = ReadByte(ref cycles, memory, address);
+            memory.Write(address, val);
             CycleTick(ref cycles);
             byte oldC = (byte)(IsFlagSet(StatusFlags, ProcessorFlags.C) ? 0x80 : 0);
             if (IsBitSet(val, 0)) SetFlag(ProcessorFlags.C); else ClearFlag(ProcessorFlags.C);
@@ -307,6 +311,7 @@ namespace LA6502.CPU
         void ExecuteINC(ref uint32 cycles, IBus memory, Word address)
         {
             byte val = ReadByte(ref cycles, memory, address);
+            memory.Write(address, val);
             CycleTick(ref cycles);
             val++;
             WriteByte(ref cycles, memory, address, val);
@@ -316,6 +321,7 @@ namespace LA6502.CPU
         void ExecuteDEC(ref uint32 cycles, IBus memory, Word address)
         {
             byte val = ReadByte(ref cycles, memory, address);
+            memory.Write(address, val);
             CycleTick(ref cycles);
             val--;
             WriteByte(ref cycles, memory, address, val);
